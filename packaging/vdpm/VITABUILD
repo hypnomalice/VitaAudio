@@ -7,7 +7,7 @@ url="https://github.com/hypnomalice/VitaAudio"
 license=('MIT')
 options=('staticlibs')
 source=("https://github.com/hypnomalice/VitaAudio/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('7f45a90ec3cd0b1877d0aef94e34142c0d84985d31d78c888e025fae254bb298')
 
 build() {
   cd "VitaAudio-${pkgver}"
