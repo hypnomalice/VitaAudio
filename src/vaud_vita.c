@@ -16,6 +16,7 @@ static volatile bool g_run     = false;
 static int16_t      *g_bufs[2] = { NULL, NULL };
 
 void vaud_hw_stop(void);
+void vaud_report_mix_cpu_ms(float ms);
 
 void vaud_lock(void) {
     if (g_mutex >= 0) sceKernelLockMutex(g_mutex, 1, NULL);
@@ -30,7 +31,10 @@ static int audio_worker_thread(SceSize args, void *argp) {
     uint32_t idx = 0u;
     while (g_run) {
         int16_t *buf = g_bufs[idx];
+        uint64_t t0 = sceKernelGetProcessTimeWide();
         vaud_mix_render_s16(buf, g_grain);
+        uint64_t t1 = sceKernelGetProcessTimeWide();
+        vaud_report_mix_cpu_ms((float)(t1 - t0) * 0.001f);
         sceAudioOutOutput(g_port, buf);
         idx ^= 1u;
     }

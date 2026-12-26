@@ -69,6 +69,15 @@ VaudResult vaud_hw_start(const VaudDesc *desc);
 void       vaud_hw_stop(void);
 void       vaud_lock(void);
 void       vaud_unlock(void);
+void       vaud_report_mix_cpu_ms(float ms);
+
+void vaud_report_mix_cpu_ms(float ms) {
+    if (g_vaud.stats.mix_cpu_ms <= 0.0f) {
+        g_vaud.stats.mix_cpu_ms = ms;
+    } else {
+        g_vaud.stats.mix_cpu_ms = g_vaud.stats.mix_cpu_ms * 0.85f + ms * 0.15f;
+    }
+}
 
 static float clampf(float v, float lo, float hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
