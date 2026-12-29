@@ -30,14 +30,20 @@ void vaud_unlock(void) {
 static int audio_worker_thread(SceSize args, void *argp) {
     (void)args; (void)argp;
     uint32_t idx = 0u;
+    uint32_t grain_cnt = 0u;
     while (__atomic_load_n(&g_run, __ATOMIC_ACQUIRE)) {
         int16_t *buf = g_bufs[idx];
-        uint64_t t0 = sceKernelGetProcessTimeWide();
-        vaud_mix_render_s16(buf, g_grain);
-        uint64_t t1 = sceKernelGetProcessTimeWide();
-        vaud_report_mix_cpu_ms((float)(t1 - t0) * 0.001f);
+        if ((grain_cnt & 7u) == 0u) {
+            uint64_t t0 = sceKernelGetProcessTimeWide();
+            vaud_mix_render_s16(buf, g_grain);
+            uint64_t t1 = sceKernelGetProcessTimeWide();
+            vaud_report_mix_cpu_ms((float)(t1 - t0) * 0.001f);
+        } else {
+            vaud_mix_render_s16(buf, g_grain);
+        }
         sceAudioOutOutput(g_port, buf);
         idx ^= 1u;
+        grain_cnt++;
     }
     return 0;
 }

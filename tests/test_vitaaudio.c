@@ -150,6 +150,55 @@ static void test_mixer_voices_pan_and_stream(void) {
     assert(out[0] >= 900 && out[0] <= 2100);
     vaud_stream_destroy(st_hi);
 
+    /* Q32.32 fixed-point voice resampler + lock-free SPSC volume/pan/pitch ramp + looping */
+    {
+        int16_t ramp_st[64 * 2];
+        for (int i = 0; i < 64; ++i) {
+            ramp_st[i * 2 + 0] = (int16_t)(i * 256);
+            ramp_st[i * 2 + 1] = (int16_t)(-i * 256);
+        }
+        VaudClip *c_st = vaud_clip_create_pcm(ramp_st, 64u, 24000u, VAUD_FMT_S16_STEREO);
+        assert(c_st != NULL);
+        VaudPlayDesc pd2;
+        vaud_play_desc_defaults(&pd2);
+        pd2.loop   = true;
+        pd2.volume = 0.25f;
+        pd2.pan    = 0.0f;
+        pd2.pitch  = 1.0f;
+        VaudVoice v2 = vaud_play(c_st, &pd2);
+        assert(v2 != VAUD_INVALID_VOICE);
+
+        /* Push lock-free SPSC voice updates before mix pass */
+        vaud_voice_set_volume(v2, 1.0f);
+        vaud_voice_set_pan(v2, -1.0f); /* hard left */
+        vaud_voice_set_pitch(v2, 1.5f);
+
+        int16_t out2[128 * 2];
+        vaud_mix_render_s16(out2, 128u);
+        /* Hard left => right channel ~ 0, left channel non-zero & ramping */
+        assert(abs(out2[64 * 2 + 1]) < 16);
+        assert(out2[64 * 2 + 0] > 1000);
+        vaud_voice_stop(v2);
+        vaud_clip_destroy(c_st);
+
+        /* 1:1 rate with linear volume ramp (48 kHz mono) */
+        int16_t const48[64];
+        for (int i = 0; i < 64; ++i) const48[i] = 16384;
+        VaudClip *c48 = vaud_clip_create_pcm(const48, 64u, 48000u, VAUD_FMT_S16_MONO);
+        assert(c48 != NULL);
+        vaud_play_desc_defaults(&pd2);
+        pd2.volume = 0.0f;
+        pd2.pan    = 0.0f;
+        VaudVoice v3 = vaud_play(c48, &pd2);
+        vaud_voice_set_volume(v3, 1.0f);
+        vaud_mix_render_s16(out2, 64u);
+        /* Frame 0 near 0, frame 63 near 16384 * 0.7071 (~11585) */
+        assert(abs(out2[0]) < 100);
+        assert(out2[63 * 2] > 9000 && out2[63 * 2] < 13000);
+        vaud_voice_stop(v3);
+        vaud_clip_destroy(c48);
+    }
+
     vaud_shutdown();
 }
 

@@ -33,7 +33,8 @@ target_include_directories(VitaAudio
 target_compile_options(VitaAudio PRIVATE
     -Wall -Wextra -Wno-unused-parameter
     -ffunction-sections -fdata-sections
-    -mcpu=cortex-a9 -mfpu=neon
+    -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon
+    -fomit-frame-pointer -fno-math-errno -fno-trapping-math
 )
 
 target_link_libraries(VitaAudio PUBLIC

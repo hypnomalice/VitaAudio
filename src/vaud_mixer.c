@@ -20,6 +20,23 @@ struct VaudClip {
     uint32_t channels; /* 1 or 2 */
 };
 
+#define VAUD_CMD_RING_CAP  256u
+#define VAUD_CMD_RING_MASK (VAUD_CMD_RING_CAP - 1u)
+
+typedef enum {
+    VAUD_CMD_SET_VOLUME = 1u,
+    VAUD_CMD_SET_PAN    = 2u,
+    VAUD_CMD_SET_PITCH  = 3u
+} VaudCmdKind;
+
+typedef struct {
+    VaudVoice handle;
+    uint32_t  kind;
+    float     v0;
+    float     v1;
+    float     v2;
+} VaudVoiceCmd;
+
 struct VaudStream {
     int16_t        *ring;
     uint32_t        mask;          /* ring_frames - 1 */
@@ -28,7 +45,7 @@ struct VaudStream {
     uint32_t        source_rate;
     _Atomic uint32_t write_pos;
     _Atomic uint32_t read_pos;
-    double          frac_phase;
+    uint64_t        frac_phase_q32; /* Q32.32 fractional frame offset in [0, 2^32) */
     float           volume;
     bool            paused;
     _Atomic bool    in_use;
@@ -42,7 +59,7 @@ typedef struct {
     bool            loop;
     uint32_t        loop_start;
     uint32_t        loop_end;
-    double          cursor;
+    uint64_t        cursor_q32; /* Q32.32 fixed-point playback cursor */
     float           pitch;
     float           vol_target;
     float           vol_cur;
@@ -52,18 +69,35 @@ typedef struct {
 } VaudVoiceSlot;
 
 typedef struct {
-    bool          initialized;
-    VaudDesc      desc;
-    float         master_vol;
-    uint32_t      next_gen;
-    VaudVoiceSlot voices[VAUD_MAX_VOICES];
-    VaudStream    streams[VAUD_MAX_STREAMS];
-    float        *mix_buf;
-    uint32_t      mix_cap_frames;
-    VaudStats     stats;
+    bool             initialized;
+    VaudDesc         desc;
+    _Atomic uint32_t master_vol_bits;
+    _Atomic uint32_t mix_cpu_ms_bits;
+    uint32_t         next_gen;
+    VaudVoiceSlot    voices[VAUD_MAX_VOICES];
+    VaudStream       streams[VAUD_MAX_STREAMS];
+    /* Lock-free SPSC control ring for Core 0 -> Core 2 real-time voice updates */
+    VaudVoiceCmd     cmd_ring[VAUD_CMD_RING_CAP];
+    _Atomic uint32_t cmd_write;
+    _Atomic uint32_t cmd_read;
+    float           *mix_buf;
+    uint32_t         mix_cap_frames;
+    VaudStats        stats;
 } VaudEngine;
 
 static VaudEngine g_vaud;
+
+static inline uint32_t vaud_f32_to_u32(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static inline float vaud_u32_to_f32(uint32_t u) {
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
 
 /* Forward hooks implemented in vaud_vita.c */
 VaudResult vaud_hw_start(const VaudDesc *desc);
@@ -73,13 +107,10 @@ void       vaud_unlock(void);
 void       vaud_report_mix_cpu_ms(float ms);
 
 void vaud_report_mix_cpu_ms(float ms) {
-    vaud_lock();
-    if (g_vaud.stats.mix_cpu_ms <= 0.0f) {
-        g_vaud.stats.mix_cpu_ms = ms;
-    } else {
-        g_vaud.stats.mix_cpu_ms = g_vaud.stats.mix_cpu_ms * 0.85f + ms * 0.15f;
-    }
-    vaud_unlock();
+    /* Lock-free atomic EMA update: zero second mutex acquire per grain */
+    float prev = vaud_u32_to_f32(atomic_load_explicit(&g_vaud.mix_cpu_ms_bits, memory_order_relaxed));
+    float next = (prev <= 0.0f) ? ms : (prev * 0.85f + ms * 0.15f);
+    atomic_store_explicit(&g_vaud.mix_cpu_ms_bits, vaud_f32_to_u32(next), memory_order_relaxed);
 }
 
 static inline bool vaud_mul_overflow(size_t a, size_t b, size_t *out) {
@@ -136,7 +167,10 @@ VaudResult vaud_init(const VaudDesc *desc) {
         g_vaud.desc.max_voices = VAUD_MAX_VOICES;
     }
 
-    g_vaud.master_vol     = 1.0f;
+    atomic_store_explicit(&g_vaud.master_vol_bits, vaud_f32_to_u32(1.0f), memory_order_relaxed);
+    atomic_store_explicit(&g_vaud.mix_cpu_ms_bits, vaud_f32_to_u32(0.0f), memory_order_relaxed);
+    atomic_store_explicit(&g_vaud.cmd_write, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_vaud.cmd_read,  0u, memory_order_relaxed);
     g_vaud.next_gen       = 1u;
     g_vaud.mix_cap_frames = g_vaud.desc.grain_samples;
     g_vaud.mix_buf        = (float *)calloc((size_t)g_vaud.mix_cap_frames * 2u, sizeof(float));
@@ -168,16 +202,11 @@ void vaud_shutdown(void) {
 
 void vaud_set_master_volume(float volume) {
     float v = clampf(volume, 0.0f, 2.0f);
-    vaud_lock();
-    g_vaud.master_vol = v;
-    vaud_unlock();
+    atomic_store_explicit(&g_vaud.master_vol_bits, vaud_f32_to_u32(v), memory_order_relaxed);
 }
 
 float vaud_get_master_volume(void) {
-    vaud_lock();
-    float v = g_vaud.master_vol;
-    vaud_unlock();
-    return v;
+    return vaud_u32_to_f32(atomic_load_explicit(&g_vaud.master_vol_bits, memory_order_relaxed));
 }
 
 void vaud_get_stats(VaudStats *out_stats) {
@@ -185,6 +214,8 @@ void vaud_get_stats(VaudStats *out_stats) {
     vaud_lock();
     *out_stats = g_vaud.stats;
     vaud_unlock();
+    out_stats->mix_cpu_ms = vaud_u32_to_f32(
+        atomic_load_explicit(&g_vaud.mix_cpu_ms_bits, memory_order_relaxed));
 }
 
 /* =========================================================================
@@ -354,7 +385,7 @@ VaudVoice vaud_play(const VaudClip *clip, const VaudPlayDesc *desc) {
     v->loop_start = (d.loop_start_frame < clip->frame_count) ? d.loop_start_frame : 0u;
     v->loop_end   = (d.loop_end_frame > v->loop_start && d.loop_end_frame <= clip->frame_count)
                   ? d.loop_end_frame : clip->frame_count;
-    v->cursor     = 0.0;
+    v->cursor_q32 = 0ull;
     v->pitch      = (d.pitch > 0.01f) ? clampf(d.pitch, 0.01f, 16.0f) : 1.0f;
     v->vol_target = clampf(d.volume, 0.0f, 2.0f);
     v->vol_cur    = v->vol_target;
@@ -362,6 +393,45 @@ VaudVoice vaud_play(const VaudClip *clip, const VaudPlayDesc *desc) {
     compute_pan_gains(v->pan, &v->pan_l, &v->pan_r);
     vaud_unlock();
     return handle;
+}
+
+static void vaud_apply_cmd_locked(const VaudVoiceCmd *cmd) {
+    VaudVoiceSlot *v = find_voice(cmd->handle);
+    if (!v) return;
+    if (cmd->kind == VAUD_CMD_SET_VOLUME) {
+        v->vol_target = cmd->v0;
+    } else if (cmd->kind == VAUD_CMD_SET_PAN) {
+        v->pan   = cmd->v0;
+        v->pan_l = cmd->v1;
+        v->pan_r = cmd->v2;
+    } else if (cmd->kind == VAUD_CMD_SET_PITCH) {
+        v->pitch = cmd->v0;
+    }
+}
+
+static void vaud_drain_cmds_locked(void) {
+    uint32_t r = atomic_load_explicit(&g_vaud.cmd_read,  memory_order_relaxed);
+    uint32_t w = atomic_load_explicit(&g_vaud.cmd_write, memory_order_acquire);
+    while (r != w) {
+        vaud_apply_cmd_locked(&g_vaud.cmd_ring[r & VAUD_CMD_RING_MASK]);
+        r++;
+    }
+    atomic_store_explicit(&g_vaud.cmd_read, r, memory_order_release);
+}
+
+static void vaud_push_voice_cmd(const VaudVoiceCmd *cmd) {
+    uint32_t w = atomic_load_explicit(&g_vaud.cmd_write, memory_order_relaxed);
+    uint32_t r = atomic_load_explicit(&g_vaud.cmd_read,  memory_order_acquire);
+    if ((w - r) < VAUD_CMD_RING_CAP) {
+        g_vaud.cmd_ring[w & VAUD_CMD_RING_MASK] = *cmd;
+        atomic_store_explicit(&g_vaud.cmd_write, w + 1u, memory_order_release);
+        return;
+    }
+    /* Rare ring-full fallback: drain and apply synchronously */
+    vaud_lock();
+    vaud_drain_cmds_locked();
+    vaud_apply_cmd_locked(cmd);
+    vaud_unlock();
 }
 
 void vaud_voice_stop(VaudVoice voice) {
@@ -391,30 +461,24 @@ void vaud_voice_pause(VaudVoice voice, bool paused) {
 }
 
 void vaud_voice_set_volume(VaudVoice voice, float volume) {
-    if (!g_vaud.initialized) return;
-    vaud_lock();
-    VaudVoiceSlot *v = find_voice(voice);
-    if (v) v->vol_target = clampf(volume, 0.0f, 2.0f);
-    vaud_unlock();
+    if (!g_vaud.initialized || voice == VAUD_INVALID_VOICE) return;
+    VaudVoiceCmd cmd = { voice, VAUD_CMD_SET_VOLUME, clampf(volume, 0.0f, 2.0f), 0.0f, 0.0f };
+    vaud_push_voice_cmd(&cmd);
 }
 
 void vaud_voice_set_pan(VaudVoice voice, float pan) {
-    if (!g_vaud.initialized) return;
-    vaud_lock();
-    VaudVoiceSlot *v = find_voice(voice);
-    if (v) {
-        v->pan = clampf(pan, -1.0f, 1.0f);
-        compute_pan_gains(v->pan, &v->pan_l, &v->pan_r);
-    }
-    vaud_unlock();
+    if (!g_vaud.initialized || voice == VAUD_INVALID_VOICE) return;
+    float p = clampf(pan, -1.0f, 1.0f);
+    float pl = 0.0f, pr = 0.0f;
+    compute_pan_gains(p, &pl, &pr);
+    VaudVoiceCmd cmd = { voice, VAUD_CMD_SET_PAN, p, pl, pr };
+    vaud_push_voice_cmd(&cmd);
 }
 
 void vaud_voice_set_pitch(VaudVoice voice, float pitch) {
-    if (!g_vaud.initialized) return;
-    vaud_lock();
-    VaudVoiceSlot *v = find_voice(voice);
-    if (v && pitch > 0.01f) v->pitch = clampf(pitch, 0.01f, 16.0f);
-    vaud_unlock();
+    if (!g_vaud.initialized || voice == VAUD_INVALID_VOICE || !(pitch > 0.01f)) return;
+    VaudVoiceCmd cmd = { voice, VAUD_CMD_SET_PITCH, clampf(pitch, 0.01f, 16.0f), 0.0f, 0.0f };
+    vaud_push_voice_cmd(&cmd);
 }
 
 bool vaud_voice_is_playing(VaudVoice voice) {
@@ -523,7 +587,7 @@ void vaud_stream_clear(VaudStream *stream) {
     if (atomic_load_explicit(&stream->in_use, memory_order_relaxed)) {
         uint32_t w = atomic_load_explicit(&stream->write_pos, memory_order_acquire);
         atomic_store_explicit(&stream->read_pos, w, memory_order_release);
-        stream->frac_phase = 0.0;
+        stream->frac_phase_q32 = 0ull;
     }
     vaud_unlock();
 }
@@ -587,6 +651,185 @@ static void mix_add_s16_1to1(float *mix_dst, const int16_t *src, uint32_t nframe
             mix_dst[(size_t)i * 2u + 1u] += s * gr;
         }
     }
+}
+
+static void mix_add_s16_1to1_ramp(float *mix_dst, const int16_t *src, uint32_t nframes,
+                                  uint32_t channels, float gl, float gr, float dgl, float dgr) {
+    if (dgl == 0.0f && dgr == 0.0f) {
+        mix_add_s16_1to1(mix_dst, src, nframes, channels, gl, gr);
+        return;
+    }
+    uint32_t i = 0u;
+    if (channels == 2u) {
+#ifdef __ARM_NEON
+        const float g0_arr[4]  = { gl, gr, gl + dgl, gr + dgr };
+        const float dg2_arr[4] = { dgl * 2.0f, dgr * 2.0f, dgl * 2.0f, dgr * 2.0f };
+        float32x4_t vg0  = vld1q_f32(g0_arr);
+        float32x4_t vdg2 = vld1q_f32(dg2_arr);
+        for (; i + 4u <= nframes; i += 4u) {
+            int16x8_t   s16 = vld1q_s16(src + (size_t)i * 2u);
+            float32x4_t f0  = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16)));
+            float32x4_t f1  = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16)));
+            float32x4_t vg1 = vaddq_f32(vg0, vdg2);
+            float32x4_t m0  = vld1q_f32(mix_dst + (size_t)i * 2u);
+            float32x4_t m1  = vld1q_f32(mix_dst + (size_t)i * 2u + 4u);
+            vst1q_f32(mix_dst + (size_t)i * 2u,      vmlaq_f32(m0, f0, vg0));
+            vst1q_f32(mix_dst + (size_t)i * 2u + 4u, vmlaq_f32(m1, f1, vg1));
+            vg0 = vaddq_f32(vg1, vdg2);
+        }
+        gl += dgl * (float)i;
+        gr += dgr * (float)i;
+#endif
+        for (; i < nframes; ++i) {
+            mix_dst[(size_t)i * 2u + 0u] += (float)src[(size_t)i * 2u + 0u] * gl;
+            mix_dst[(size_t)i * 2u + 1u] += (float)src[(size_t)i * 2u + 1u] * gr;
+            gl += dgl;
+            gr += dgr;
+        }
+    } else {
+#ifdef __ARM_NEON
+        const float ramp0123[4] = { 0.0f, 1.0f, 2.0f, 3.0f };
+        float32x4_t vramp = vld1q_f32(ramp0123);
+        float32x4_t vgl   = vmlaq_f32(vdupq_n_f32(gl), vdupq_n_f32(dgl), vramp);
+        float32x4_t vgr   = vmlaq_f32(vdupq_n_f32(gr), vdupq_n_f32(dgr), vramp);
+        float32x4_t vdgl4 = vdupq_n_f32(dgl * 4.0f);
+        float32x4_t vdgr4 = vdupq_n_f32(dgr * 4.0f);
+        for (; i + 4u <= nframes; i += 4u) {
+            int16x4_t     s16 = vld1_s16(src + i);
+            float32x4_t   sf  = vcvtq_f32_s32(vmovl_s16(s16));
+            float32x4x2_t m   = vld2q_f32(mix_dst + (size_t)i * 2u);
+            m.val[0] = vmlaq_f32(m.val[0], sf, vgl);
+            m.val[1] = vmlaq_f32(m.val[1], sf, vgr);
+            vst2q_f32(mix_dst + (size_t)i * 2u, m);
+            vgl = vaddq_f32(vgl, vdgl4);
+            vgr = vaddq_f32(vgr, vdgr4);
+        }
+        gl += dgl * (float)i;
+        gr += dgr * (float)i;
+#endif
+        for (; i < nframes; ++i) {
+            float s = (float)src[i];
+            mix_dst[(size_t)i * 2u + 0u] += s * gl;
+            mix_dst[(size_t)i * 2u + 1u] += s * gr;
+            gl += dgl;
+            gr += dgr;
+        }
+    }
+}
+
+/* Q32.32 fixed-point linear resampler for safe in-bounds spans (idx0 + 1 < limit):
+ * zero FP64, hoisted channel count, 4 frames/iter NEON. */
+static uint64_t mix_resample_mono_q32_safe(float *mix_dst, const int16_t *samples,
+                                           uint32_t nframes, uint64_t cur_q32, uint64_t step_q32,
+                                           float gl, float gr, float dgl, float dgr) {
+    const float inv65536 = 1.0f / 65536.0f;
+    uint32_t k = 0u;
+#ifdef __ARM_NEON
+    const float ramp0123[4] = { 0.0f, 1.0f, 2.0f, 3.0f };
+    float32x4_t vramp     = vld1q_f32(ramp0123);
+    float32x4_t vinv65536 = vdupq_n_f32(inv65536);
+    float32x4_t vgl       = vmlaq_f32(vdupq_n_f32(gl), vdupq_n_f32(dgl), vramp);
+    float32x4_t vgr       = vmlaq_f32(vdupq_n_f32(gr), vdupq_n_f32(dgr), vramp);
+    float32x4_t vdgl4     = vdupq_n_f32(dgl * 4.0f);
+    float32x4_t vdgr4     = vdupq_n_f32(dgr * 4.0f);
+    for (; k + 4u <= nframes; k += 4u) {
+        uint32_t i0 = (uint32_t)(cur_q32 >> 32); uint32_t f0 = (uint32_t)((cur_q32 >> 16) & 0xFFFFu); cur_q32 += step_q32;
+        uint32_t i1 = (uint32_t)(cur_q32 >> 32); uint32_t f1 = (uint32_t)((cur_q32 >> 16) & 0xFFFFu); cur_q32 += step_q32;
+        uint32_t i2 = (uint32_t)(cur_q32 >> 32); uint32_t f2 = (uint32_t)((cur_q32 >> 16) & 0xFFFFu); cur_q32 += step_q32;
+        uint32_t i3 = (uint32_t)(cur_q32 >> 32); uint32_t f3 = (uint32_t)((cur_q32 >> 16) & 0xFFFFu); cur_q32 += step_q32;
+
+        const int16_t  s0a[4] = { samples[i0], samples[i1], samples[i2], samples[i3] };
+        const int16_t  s1a[4] = { samples[i0 + 1u], samples[i1 + 1u], samples[i2 + 1u], samples[i3 + 1u] };
+        const uint32_t fa[4]  = { f0, f1, f2, f3 };
+
+        float32x4_t vs0 = vcvtq_f32_s32(vmovl_s16(vld1_s16(s0a)));
+        float32x4_t vs1 = vcvtq_f32_s32(vmovl_s16(vld1_s16(s1a)));
+        float32x4_t vfr = vmulq_f32(vcvtq_f32_u32(vld1q_u32(fa)), vinv65536);
+        float32x4_t vsm = vmlaq_f32(vs0, vsubq_f32(vs1, vs0), vfr);
+
+        float32x4x2_t m = vld2q_f32(mix_dst + (size_t)k * 2u);
+        m.val[0] = vmlaq_f32(m.val[0], vsm, vgl);
+        m.val[1] = vmlaq_f32(m.val[1], vsm, vgr);
+        vst2q_f32(mix_dst + (size_t)k * 2u, m);
+        vgl = vaddq_f32(vgl, vdgl4);
+        vgr = vaddq_f32(vgr, vdgr4);
+    }
+    gl += dgl * (float)k;
+    gr += dgr * (float)k;
+#endif
+    for (; k < nframes; ++k) {
+        uint32_t idx  = (uint32_t)(cur_q32 >> 32);
+        float    frac = (float)((uint32_t)((cur_q32 >> 16) & 0xFFFFu)) * inv65536;
+        float    s0   = (float)samples[idx];
+        float    s1   = (float)samples[idx + 1u];
+        float    sm   = s0 + (s1 - s0) * frac;
+        mix_dst[(size_t)k * 2u + 0u] += sm * gl;
+        mix_dst[(size_t)k * 2u + 1u] += sm * gr;
+        gl += dgl;
+        gr += dgr;
+        cur_q32 += step_q32;
+    }
+    return cur_q32;
+}
+
+static uint64_t mix_resample_stereo_q32_safe(float *mix_dst, const int16_t *samples,
+                                             uint32_t nframes, uint64_t cur_q32, uint64_t step_q32,
+                                             float gl, float gr, float dgl, float dgr) {
+    const float inv65536 = 1.0f / 65536.0f;
+    uint32_t k = 0u;
+#ifdef __ARM_NEON
+    const float ramp0123[4] = { 0.0f, 1.0f, 2.0f, 3.0f };
+    float32x4_t vramp     = vld1q_f32(ramp0123);
+    float32x4_t vinv65536 = vdupq_n_f32(inv65536);
+    float32x4_t vgl       = vmlaq_f32(vdupq_n_f32(gl), vdupq_n_f32(dgl), vramp);
+    float32x4_t vgr       = vmlaq_f32(vdupq_n_f32(gr), vdupq_n_f32(dgr), vramp);
+    float32x4_t vdgl4     = vdupq_n_f32(dgl * 4.0f);
+    float32x4_t vdgr4     = vdupq_n_f32(dgr * 4.0f);
+    for (; k + 4u <= nframes; k += 4u) {
+        uint32_t i0 = (uint32_t)(cur_q32 >> 32); uint32_t f0 = (uint32_t)((cur_q32 >> 16) & 0xFFFFu); cur_q32 += step_q32;
+        uint32_t i1 = (uint32_t)(cur_q32 >> 32); uint32_t f1 = (uint32_t)((cur_q32 >> 16) & 0xFFFFu); cur_q32 += step_q32;
+        uint32_t i2 = (uint32_t)(cur_q32 >> 32); uint32_t f2 = (uint32_t)((cur_q32 >> 16) & 0xFFFFu); cur_q32 += step_q32;
+        uint32_t i3 = (uint32_t)(cur_q32 >> 32); uint32_t f3 = (uint32_t)((cur_q32 >> 16) & 0xFFFFu); cur_q32 += step_q32;
+
+        const int16_t l0a[4] = { samples[(size_t)i0 * 2u],      samples[(size_t)i1 * 2u],      samples[(size_t)i2 * 2u],      samples[(size_t)i3 * 2u] };
+        const int16_t r0a[4] = { samples[(size_t)i0 * 2u + 1u], samples[(size_t)i1 * 2u + 1u], samples[(size_t)i2 * 2u + 1u], samples[(size_t)i3 * 2u + 1u] };
+        const int16_t l1a[4] = { samples[(size_t)i0 * 2u + 2u], samples[(size_t)i1 * 2u + 2u], samples[(size_t)i2 * 2u + 2u], samples[(size_t)i3 * 2u + 2u] };
+        const int16_t r1a[4] = { samples[(size_t)i0 * 2u + 3u], samples[(size_t)i1 * 2u + 3u], samples[(size_t)i2 * 2u + 3u], samples[(size_t)i3 * 2u + 3u] };
+        const uint32_t fa[4] = { f0, f1, f2, f3 };
+
+        float32x4_t vl0 = vcvtq_f32_s32(vmovl_s16(vld1_s16(l0a)));
+        float32x4_t vr0 = vcvtq_f32_s32(vmovl_s16(vld1_s16(r0a)));
+        float32x4_t vl1 = vcvtq_f32_s32(vmovl_s16(vld1_s16(l1a)));
+        float32x4_t vr1 = vcvtq_f32_s32(vmovl_s16(vld1_s16(r1a)));
+        float32x4_t vfr = vmulq_f32(vcvtq_f32_u32(vld1q_u32(fa)), vinv65536);
+
+        float32x4_t vsl = vmlaq_f32(vl0, vsubq_f32(vl1, vl0), vfr);
+        float32x4_t vsr = vmlaq_f32(vr0, vsubq_f32(vr1, vr0), vfr);
+
+        float32x4x2_t m = vld2q_f32(mix_dst + (size_t)k * 2u);
+        m.val[0] = vmlaq_f32(m.val[0], vsl, vgl);
+        m.val[1] = vmlaq_f32(m.val[1], vsr, vgr);
+        vst2q_f32(mix_dst + (size_t)k * 2u, m);
+        vgl = vaddq_f32(vgl, vdgl4);
+        vgr = vaddq_f32(vgr, vdgr4);
+    }
+    gl += dgl * (float)k;
+    gr += dgr * (float)k;
+#endif
+    for (; k < nframes; ++k) {
+        uint32_t idx  = (uint32_t)(cur_q32 >> 32);
+        float    frac = (float)((uint32_t)((cur_q32 >> 16) & 0xFFFFu)) * inv65536;
+        float    l0   = (float)samples[(size_t)idx * 2u + 0u];
+        float    r0   = (float)samples[(size_t)idx * 2u + 1u];
+        float    l1   = (float)samples[(size_t)idx * 2u + 2u];
+        float    r1   = (float)samples[(size_t)idx * 2u + 3u];
+        mix_dst[(size_t)k * 2u + 0u] += (l0 + (l1 - l0) * frac) * gl;
+        mix_dst[(size_t)k * 2u + 1u] += (r0 + (r1 - r0) * frac) * gr;
+        gl += dgl;
+        gr += dgr;
+        cur_q32 += step_q32;
+    }
+    return cur_q32;
 }
 
 static void convert_mix_to_s16(const float *mix, int16_t *out, uint32_t samples_total,
@@ -681,6 +924,9 @@ void vaud_mix_render_s16(int16_t *out_stereo_s16, uint32_t frame_count) {
         return;
     }
 
+    /* Drain lock-free SPSC voice parameter updates from Core 0 */
+    vaud_drain_cmds_locked();
+
     if (frame_count > g_vaud.mix_cap_frames) {
         float *nb = (float *)realloc(g_vaud.mix_buf, (size_t)frame_count * 2u * sizeof(float));
         if (!nb) {
@@ -697,6 +943,7 @@ void vaud_mix_render_s16(int16_t *out_stereo_s16, uint32_t frame_count) {
 
     const double inv_out_rate = 1.0 / (double)g_vaud.desc.sample_rate;
     const float  inv_s16      = 1.0f / 32768.0f;
+    const float  inv_65536    = 1.0f / 65536.0f;
 
     uint32_t active_v = 0u;
     uint32_t active_s = 0u;
@@ -708,18 +955,19 @@ void vaud_mix_render_s16(int16_t *out_stereo_s16, uint32_t frame_count) {
         active_v++;
 
         const VaudClip *c = v->clip;
+        const uint32_t ch = c->channels;
         float pan_l = v->pan_l;
         float pan_r = v->pan_r;
+        float vol   = v->vol_cur;
+        float dv    = (v->vol_target - vol) / (float)frame_count;
 
-        /* 1:1 rate NEON/scalar fast path when integer-aligned and constant volume */
-        double cur_floor = floor(v->cursor);
+        /* 1:1 rate NEON/scalar fast path when integer-aligned (supports linear volume ramping!) */
         if (c->sample_rate == g_vaud.desc.sample_rate &&
             v->pitch == 1.0f &&
-            v->vol_cur == v->vol_target &&
-            v->cursor == cur_floor) {
-            uint32_t idx   = (uint32_t)cur_floor;
-            float    gl    = v->vol_cur * pan_l * inv_s16;
-            float    gr    = v->vol_cur * pan_r * inv_s16;
+            (v->cursor_q32 & 0xFFFFFFFFull) == 0ull) {
+            uint32_t idx   = (uint32_t)(v->cursor_q32 >> 32);
+            float    dgl   = dv * pan_l * inv_s16;
+            float    dgr   = dv * pan_r * inv_s16;
             uint32_t rem   = frame_count;
             uint32_t dst_f = 0u;
             while (rem > 0u) {
@@ -734,61 +982,91 @@ void vaud_mix_render_s16(int16_t *out_stereo_s16, uint32_t frame_count) {
                 }
                 uint32_t chunk = v->loop_end - idx;
                 if (chunk > rem) chunk = rem;
-                mix_add_s16_1to1(mix + (size_t)dst_f * 2u,
-                                 c->samples + (size_t)idx * c->channels,
-                                 chunk, c->channels, gl, gr);
+                float gl = vol * pan_l * inv_s16;
+                float gr = vol * pan_r * inv_s16;
+                mix_add_s16_1to1_ramp(mix + (size_t)dst_f * 2u,
+                                      c->samples + (size_t)idx * ch,
+                                      chunk, ch, gl, gr, dgl, dgr);
+                vol   += dv * (float)chunk;
                 idx   += chunk;
                 dst_f += chunk;
                 rem   -= chunk;
             }
-            v->cursor = (double)idx;
+            v->cursor_q32 = (uint64_t)idx << 32;
+            v->vol_cur    = v->vol_target;
             continue;
         }
 
-        double step = ((double)c->sample_rate * (double)v->pitch) * inv_out_rate;
-        float  vol  = v->vol_cur;
-        float  dv   = (v->vol_target - vol) / (float)frame_count;
+        /* Q32.32 fixed-point resampler with hoisted channel + safe loop-boundary span */
+        uint64_t step_q32 = (uint64_t)(((double)c->sample_rate * (double)v->pitch) * inv_out_rate * 4294967296.0 + 0.5);
+        if (step_q32 == 0ull) step_q32 = 1ull;
 
-        for (uint32_t f = 0; f < frame_count; ++f) {
-            uint32_t idx0 = (uint32_t)v->cursor;
-            if (idx0 >= v->loop_end) {
-                if (v->loop && v->loop_end > v->loop_start) {
-                    double span = (double)(v->loop_end - v->loop_start);
-                    while (v->cursor >= (double)v->loop_end) v->cursor -= span;
-                    idx0 = (uint32_t)v->cursor;
+        uint64_t cur        = v->cursor_q32;
+        uint64_t lend_q32   = (uint64_t)v->loop_end << 32;
+        uint64_t lspan_q32  = (v->loop_end > v->loop_start) ? ((uint64_t)(v->loop_end - v->loop_start) << 32) : 0ull;
+        uint64_t safe_limit = (v->loop_end >= 2u) ? (((uint64_t)(v->loop_end - 1u) << 32) - 1ull) : 0ull;
+        float    dgl        = dv * pan_l * inv_s16;
+        float    dgr        = dv * pan_r * inv_s16;
+
+        uint32_t f = 0u;
+        while (f < frame_count) {
+            if (cur >= lend_q32) {
+                if (v->loop && lspan_q32 > 0ull) {
+                    cur -= lspan_q32 * (((cur - lend_q32) / lspan_q32) + 1ull);
                 } else {
                     v->active = false;
                     break;
                 }
             }
+
+            /* Fast interior span where idx0 + 1 < loop_end: 0 boundary checks, 4-wide NEON */
+            if (v->loop_end >= 2u && cur <= safe_limit) {
+                uint64_t max_safe = ((safe_limit - cur) / step_q32) + 1ull;
+                uint32_t rem      = frame_count - f;
+                uint32_t safe     = (max_safe < (uint64_t)rem) ? (uint32_t)max_safe : rem;
+                float gl = vol * pan_l * inv_s16;
+                float gr = vol * pan_r * inv_s16;
+                if (ch == 1u) {
+                    cur = mix_resample_mono_q32_safe(mix + (size_t)f * 2u, c->samples,
+                                                     safe, cur, step_q32, gl, gr, dgl, dgr);
+                } else {
+                    cur = mix_resample_stereo_q32_safe(mix + (size_t)f * 2u, c->samples,
+                                                       safe, cur, step_q32, gl, gr, dgl, dgr);
+                }
+                vol += dv * (float)safe;
+                f   += safe;
+                continue;
+            }
+
+            /* Boundary frame (idx0 == loop_end - 1) */
+            uint32_t idx0 = (uint32_t)(cur >> 32);
             uint32_t idx1 = idx0 + 1u;
             if (idx1 >= v->loop_end) {
                 idx1 = v->loop ? v->loop_start : (v->loop_end - 1u);
             }
-            float frac = (float)(v->cursor - (double)idx0);
-
-            float sl, sr;
-            if (c->channels == 1u) {
+            float frac = (float)((uint32_t)((cur >> 16) & 0xFFFFu)) * inv_65536;
+            float gl   = vol * pan_l * inv_s16;
+            float gr   = vol * pan_r * inv_s16;
+            if (ch == 1u) {
                 float s0 = (float)c->samples[idx0];
                 float s1 = (float)c->samples[idx1];
-                float sm = (s0 + (s1 - s0) * frac) * inv_s16;
-                sl = sm;
-                sr = sm;
+                float sm = s0 + (s1 - s0) * frac;
+                mix[(size_t)f * 2u + 0u] += sm * gl;
+                mix[(size_t)f * 2u + 1u] += sm * gr;
             } else {
                 float l0 = (float)c->samples[(size_t)idx0 * 2u + 0u];
                 float r0 = (float)c->samples[(size_t)idx0 * 2u + 1u];
                 float l1 = (float)c->samples[(size_t)idx1 * 2u + 0u];
                 float r1 = (float)c->samples[(size_t)idx1 * 2u + 1u];
-                sl = (l0 + (l1 - l0) * frac) * inv_s16;
-                sr = (r0 + (r1 - r0) * frac) * inv_s16;
+                mix[(size_t)f * 2u + 0u] += (l0 + (l1 - l0) * frac) * gl;
+                mix[(size_t)f * 2u + 1u] += (r0 + (r1 - r0) * frac) * gr;
             }
-
-            mix[(size_t)f * 2u + 0u] += sl * (vol * pan_l);
-            mix[(size_t)f * 2u + 1u] += sr * (vol * pan_r);
             vol += dv;
-            v->cursor += step;
+            cur += step_q32;
+            f++;
         }
-        v->vol_cur = v->vol_target;
+        v->cursor_q32 = cur;
+        v->vol_cur    = v->vol_target;
     }
 
     /* 2. Mix active lock-free streams */
@@ -799,10 +1077,11 @@ void vaud_mix_render_s16(int16_t *out_stereo_s16, uint32_t frame_count) {
 
         uint32_t w = atomic_load_explicit(&s->write_pos, memory_order_acquire);
         uint32_t r = atomic_load_explicit(&s->read_pos,  memory_order_relaxed);
+        const uint32_t ch = s->channels;
         float gain = s->volume * inv_s16;
         bool underrun = false;
 
-        if (s->source_rate == g_vaud.desc.sample_rate && s->frac_phase == 0.0) {
+        if (s->source_rate == g_vaud.desc.sample_rate && s->frac_phase_q32 == 0ull) {
             /* 1:1 rate NEON/scalar fast path */
             uint32_t avail  = w - r;
             uint32_t to_mix = frame_count;
@@ -817,58 +1096,95 @@ void vaud_mix_render_s16(int16_t *out_stereo_s16, uint32_t frame_count) {
                 uint32_t chunk  = to_mix - dst_f;
                 if (chunk > contig) chunk = contig;
                 mix_add_s16_1to1(mix + (size_t)dst_f * 2u,
-                                 s->ring + (size_t)i0 * s->channels,
-                                 chunk, s->channels, gain, gain);
+                                 s->ring + (size_t)i0 * ch,
+                                 chunk, ch, gain, gain);
                 r     += chunk;
                 dst_f += chunk;
             }
         } else {
-            double step = (double)s->source_rate * inv_out_rate;
-            for (uint32_t f = 0; f < frame_count; ++f) {
+            uint64_t step_q32 = (uint64_t)(((double)s->source_rate * inv_out_rate) * 4294967296.0 + 0.5);
+            if (step_q32 == 0ull) step_q32 = 1ull;
+            uint64_t phase = s->frac_phase_q32;
+            uint32_t f = 0u;
+
+            while (f < frame_count) {
                 uint32_t avail = w - r;
                 if (avail == 0u) {
                     underrun = true;
                     break;
                 }
-                uint32_t i0 = r & s->mask;
-                uint32_t i1 = (avail > 1u) ? ((r + 1u) & s->mask) : i0;
-                float frac = (float)s->frac_phase;
 
-                float sl, sr;
-                if (s->channels == 1u) {
-                    float a = (float)s->ring[i0];
-                    float b = (float)s->ring[i1];
-                    sl = sr = (a + (b - a) * frac) * gain;
+                uint32_t i0          = r & s->mask;
+                uint32_t contig_ring = s->capacity - i0;
+                uint32_t safe_src    = (avail < contig_ring) ? avail : contig_ring;
+                /* Safe contiguous non-wrapping span where idx + 1 < safe_src */
+                if (safe_src >= 2u) {
+                    uint64_t limit_q32 = (((uint64_t)(safe_src - 1u)) << 32) - 1ull;
+                    if (phase <= limit_q32) {
+                        uint64_t max_safe = ((limit_q32 - phase) / step_q32) + 1ull;
+                        uint32_t rem      = frame_count - f;
+                        uint32_t safe     = (max_safe < (uint64_t)rem) ? (uint32_t)max_safe : rem;
+                        uint64_t end_p;
+                        if (ch == 1u) {
+                            end_p = mix_resample_mono_q32_safe(mix + (size_t)f * 2u, s->ring + i0,
+                                                               safe, phase, step_q32, gain, gain, 0.0f, 0.0f);
+                        } else {
+                            end_p = mix_resample_stereo_q32_safe(mix + (size_t)f * 2u, s->ring + (size_t)i0 * 2u,
+                                                                 safe, phase, step_q32, gain, gain, 0.0f, 0.0f);
+                        }
+                        if (end_p >= ((uint64_t)avail << 32)) {
+                            r += avail;
+                            phase = 0ull;
+                        } else {
+                            r += (uint32_t)(end_p >> 32);
+                            phase = end_p & 0xFFFFFFFFull;
+                        }
+                        f += safe;
+                        continue;
+                    }
+                }
+
+                /* Wrap/boundary frame */
+                uint32_t i1   = (avail > 1u) ? ((r + 1u) & s->mask) : i0;
+                float    frac = (float)((uint32_t)((phase >> 16) & 0xFFFFu)) * inv_65536;
+                if (ch == 1u) {
+                    float a  = (float)s->ring[i0];
+                    float b  = (float)s->ring[i1];
+                    float sm = (a + (b - a) * frac) * gain;
+                    mix[(size_t)f * 2u + 0u] += sm;
+                    mix[(size_t)f * 2u + 1u] += sm;
                 } else {
                     float l0 = (float)s->ring[(size_t)i0 * 2u + 0u];
                     float r0 = (float)s->ring[(size_t)i0 * 2u + 1u];
                     float l1 = (float)s->ring[(size_t)i1 * 2u + 0u];
                     float r1 = (float)s->ring[(size_t)i1 * 2u + 1u];
-                    sl = (l0 + (l1 - l0) * frac) * gain;
-                    sr = (r0 + (r1 - r0) * frac) * gain;
+                    mix[(size_t)f * 2u + 0u] += (l0 + (l1 - l0) * frac) * gain;
+                    mix[(size_t)f * 2u + 1u] += (r0 + (r1 - r0) * frac) * gain;
                 }
-                mix[(size_t)f * 2u + 0u] += sl;
-                mix[(size_t)f * 2u + 1u] += sr;
 
-                s->frac_phase += step;
-                if (s->frac_phase >= (double)avail) {
+                phase += step_q32;
+                if (phase >= ((uint64_t)avail << 32)) {
                     r += avail;
-                    s->frac_phase = 0.0;
+                    phase = 0ull;
                 } else {
-                    uint32_t adv = (uint32_t)s->frac_phase;
+                    uint32_t adv = (uint32_t)(phase >> 32);
                     if (adv > 0u) {
                         r += adv;
-                        s->frac_phase -= (double)adv;
+                        phase &= 0xFFFFFFFFull;
                     }
                 }
+                f++;
             }
+            s->frac_phase_q32 = phase;
         }
         atomic_store_explicit(&s->read_pos, r, memory_order_release);
         if (underrun) g_vaud.stats.underruns++;
     }
 
+    float master_vol = vaud_u32_to_f32(
+        atomic_load_explicit(&g_vaud.master_vol_bits, memory_order_relaxed));
     convert_mix_to_s16(mix, out_stereo_s16, frame_count * 2u,
-                       g_vaud.master_vol, g_vaud.desc.soft_limiter,
+                       master_vol, g_vaud.desc.soft_limiter,
                        &g_vaud.stats.clipped_samples);
 
     g_vaud.stats.active_voices  = active_v;
