@@ -28,6 +28,24 @@ static void test_gc_adpcm_and_ps2_vag(void) {
     uint8_t fl = vaud_decode_ps2_vag_block(blk, &vag, out28);
     assert(fl == 0x02u);
     assert(out28[0] == 16 && out28[1] == 32);
+
+    /* PS2 VAG clip: 1 active block + 0x07 silent terminator -> 28 frames (not 56) */
+    uint8_t vag_eos[32];
+    memset(vag_eos, 0, sizeof(vag_eos));
+    vag_eos[0] = 0x08u; vag_eos[1] = 0x00u; vag_eos[2] = 0x21u;
+    vag_eos[17] = 0x07u;
+    VaudClip *vc = vaud_clip_create_ps2_vag(vag_eos, sizeof(vag_eos), 44100u);
+    assert(vc != NULL && vaud_clip_frame_count(vc) == 28u);
+    vaud_clip_destroy(vc);
+
+    /* PS2 VAG clip: 0x01 one-shot final block -> decodes that block and stops */
+    uint8_t vag_one[32];
+    memset(vag_one, 0, sizeof(vag_one));
+    vag_one[0] = 0x08u; vag_one[1] = 0x01u; vag_one[2] = 0x21u;
+    vag_one[16] = 0x08u; vag_one[17] = 0x00u; vag_one[18] = 0x33u;
+    VaudClip *vc1 = vaud_clip_create_ps2_vag(vag_one, sizeof(vag_one), 44100u);
+    assert(vc1 != NULL && vaud_clip_frame_count(vc1) == 28u);
+    vaud_clip_destroy(vc1);
 }
 
 static void test_wav_parser(void) {
@@ -44,6 +62,20 @@ static void test_wav_parser(void) {
     assert(vaud_parse_wav_s16(wav, sizeof(wav), &pcm, &frames, &rate, &ch) == VAUD_OK);
     assert(frames == 4u && rate == 24000u && ch == 1u);
     assert(pcm[0] == 0x1000 && pcm[1] == 0x2000 && pcm[2] == (int16_t)0xF000);
+    free(pcm);
+
+    /* 8-bit unsigned WAV with negative shifted values & crafted huge trailing chunk size */
+    uint8_t wav8[44 + 4 + 8] = {
+        'R','I','F','F', 48,0,0,0, 'W','A','V','E',
+        'f','m','t',' ', 16,0,0,0,
+        1,0, 1,0, 0x80,0xBB,0,0, 0x80,0xBB,0,0, 1,0, 8,0,
+        'd','a','t','a', 4,0,0,0,
+        0, 128, 255, 64,
+        'J','U','N','K', 0xFF,0xFF,0xFF,0xFF
+    };
+    assert(vaud_parse_wav_s16(wav8, sizeof(wav8), &pcm, &frames, &rate, &ch) == VAUD_OK);
+    assert(frames == 4u && rate == 48000u && ch == 1u);
+    assert(pcm[0] == -32768 && pcm[1] == 0 && pcm[2] == 127 * 256 && pcm[3] == -64 * 256);
     free(pcm);
 }
 
@@ -93,6 +125,31 @@ static void test_mixer_voices_pan_and_stream(void) {
     assert(rem >= 120u && rem <= 140u);
 
     vaud_stream_destroy(st);
+
+    /* 1:1 48kHz stereo stream fast path & high-rate underrun resampler phase clamp */
+    VaudStream *st48 = vaud_stream_create(48000u, 2u, 256u);
+    assert(st48 != NULL);
+    int16_t s48[64 * 2];
+    for (int i = 0; i < 64; ++i) { s48[i * 2] = 4096; s48[i * 2 + 1] = -4096; }
+    assert(vaud_stream_push_s16(st48, s48, 64u) == 64u);
+    vaud_mix_render_s16(out, 64u);
+    assert(abs(out[0] - 4096) <= 2 && abs(out[1] + 4096) <= 2);
+    vaud_stream_clear(st48);
+    assert(vaud_stream_queued_frames(st48) == 0u);
+    vaud_stream_destroy(st48);
+
+    /* High source rate (192 kHz, step=4.0) underrun -> next push must not extrapolate */
+    VaudStream *st_hi = vaud_stream_create(192000u, 1u, 256u);
+    assert(st_hi != NULL);
+    int16_t hi_in[3] = { 1000, 1000, 1000 };
+    assert(vaud_stream_push_s16(st_hi, hi_in, 3u) == 3u);
+    vaud_mix_render_s16(out, 8u);
+    int16_t hi_in2[8] = { 1000, 2000, 1000, 2000, 1000, 2000, 1000, 2000 };
+    assert(vaud_stream_push_s16(st_hi, hi_in2, 8u) == 8u);
+    vaud_mix_render_s16(out, 2u);
+    assert(out[0] >= 900 && out[0] <= 2100);
+    vaud_stream_destroy(st_hi);
+
     vaud_shutdown();
 }
 

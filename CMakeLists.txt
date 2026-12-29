@@ -38,6 +38,7 @@ target_compile_options(VitaAudio PRIVATE
 
 target_link_libraries(VitaAudio PUBLIC
     SceAudio_stub
+    SceKernelThreadMgr_stub
     SceLibKernel_stub
     m
 )

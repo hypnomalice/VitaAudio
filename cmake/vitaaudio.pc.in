@@ -6,5 +6,5 @@ includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 Name: VitaAudio
 Description: Clean-room MIT-licensed low-latency ARM NEON audio mixer and console ADPCM library for PS Vita
 Version: @PROJECT_VERSION@
-Libs: -L${libdir} -lVitaAudio -lSceAudio_stub -lSceLibKernel_stub -lm
+Libs: -L${libdir} -lVitaAudio -lSceAudio_stub -lSceKernelThreadMgr_stub -lSceLibKernel_stub -lm
 Cflags: -I${includedir}

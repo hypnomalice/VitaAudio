@@ -13,7 +13,7 @@ static bool          g_mutex_ok = false;
 static SceUID        g_thread  = -1;
 static int           g_port    = -1;
 static uint32_t      g_grain   = VAUD_DEFAULT_GRAIN;
-static volatile bool g_run     = false;
+static bool          g_run     = false;
 static int16_t      *g_bufs[2] = { NULL, NULL };
 
 void vaud_hw_stop(void);
@@ -30,7 +30,7 @@ void vaud_unlock(void) {
 static int audio_worker_thread(SceSize args, void *argp) {
     (void)args; (void)argp;
     uint32_t idx = 0u;
-    while (g_run) {
+    while (__atomic_load_n(&g_run, __ATOMIC_ACQUIRE)) {
         int16_t *buf = g_bufs[idx];
         uint64_t t0 = sceKernelGetProcessTimeWide();
         vaud_mix_render_s16(buf, g_grain);
@@ -70,17 +70,19 @@ VaudResult vaud_hw_start(const VaudDesc *desc) {
         return VAUD_ERR_OOM;
     }
 
-    g_run = true;
+    __atomic_store_n(&g_run, true, __ATOMIC_RELEASE);
     int prio = desc->thread_priority ? desc->thread_priority : 0x40;
     int cpu  = desc->thread_cpu_mask ? (int)desc->thread_cpu_mask : 0x40000;
     g_thread = sceKernelCreateThread("VitaAudioMix", audio_worker_thread, prio, 0x10000, 0, cpu, NULL);
     if (g_thread < 0) {
-        g_run = false;
+        __atomic_store_n(&g_run, false, __ATOMIC_RELEASE);
         vaud_hw_stop();
         return VAUD_ERR_SYS;
     }
     if (sceKernelStartThread(g_thread, 0, NULL) < 0) {
-        g_run = false;
+        __atomic_store_n(&g_run, false, __ATOMIC_RELEASE);
+        sceKernelDeleteThread(g_thread);
+        g_thread = -1;
         vaud_hw_stop();
         return VAUD_ERR_SYS;
     }
@@ -88,7 +90,7 @@ VaudResult vaud_hw_start(const VaudDesc *desc) {
 }
 
 void vaud_hw_stop(void) {
-    g_run = false;
+    __atomic_store_n(&g_run, false, __ATOMIC_RELEASE);
     if (g_thread >= 0) {
         sceKernelWaitThreadEnd(g_thread, NULL, NULL);
         sceKernelDeleteThread(g_thread);

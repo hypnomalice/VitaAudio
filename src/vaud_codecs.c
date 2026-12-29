@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static inline int16_t clamp_s16(int32_t v) {
+static inline int16_t clamp_s16(int64_t v) {
     if (v >  32767) return  32767;
     if (v < -32768) return -32768;
     return (int16_t)v;
@@ -37,7 +37,8 @@ void vaud_decode_gc_adpcm_frame(const uint8_t frame[8], VaudGcAdpcmState *state,
         int32_t nib  = (i & 1u) ? (int32_t)(byte & 0x0Fu) : (int32_t)(byte >> 4);
         if (nib >= 8) nib -= 16;
 
-        int32_t sample = ((nib * scale) << 11) + 1024 + (c1 * yn1 + c2 * yn2);
+        int64_t sample = (int64_t)nib * (int64_t)scale * 2048 + 1024 +
+                         (int64_t)c1 * (int64_t)yn1 + (int64_t)c2 * (int64_t)yn2;
         sample >>= 11;
         int16_t s = clamp_s16(sample);
         out14[i] = s;
@@ -116,11 +117,11 @@ VaudResult vaud_parse_wav_s16(const void *wav_data, size_t wav_bytes,
     uint32_t data_size = 0u;
 
     size_t off = 12u;
-    while (off + 8u <= wav_bytes) {
+    while (wav_bytes - off >= 8u) {
         const uint8_t *ch = p + off;
         uint32_t csize = read_le32(ch + 4);
         off += 8u;
-        if (off + csize > wav_bytes) csize = (uint32_t)(wav_bytes - off);
+        if ((size_t)csize > wav_bytes - off) csize = (uint32_t)(wav_bytes - off);
 
         if (memcmp(ch, "fmt ", 4) == 0 && csize >= 16u) {
             audio_fmt   = read_le16(p + off + 0);
@@ -131,7 +132,11 @@ VaudResult vaud_parse_wav_s16(const void *wav_data, size_t wav_bytes,
             data_ptr  = p + off;
             data_size = csize;
         }
-        off += csize + (csize & 1u);
+        off += (size_t)csize;
+        if ((csize & 1u) != 0u) {
+            if (wav_bytes - off < 1u) break;
+            off += 1u;
+        }
     }
 
     if (audio_fmt != 1u || (channels != 1u && channels != 2u) ||
@@ -142,6 +147,7 @@ VaudResult vaud_parse_wav_s16(const void *wav_data, size_t wav_bytes,
     uint32_t bytes_per_frame = (uint32_t)channels * (uint32_t)(bps / 8u);
     uint32_t frames = data_size / bytes_per_frame;
     if (frames == 0u) return VAUD_ERR_FORMAT;
+    if ((size_t)frames > SIZE_MAX / ((size_t)channels * sizeof(int16_t))) return VAUD_ERR_OOM;
 
     int16_t *pcm = (int16_t *)malloc((size_t)frames * (size_t)channels * sizeof(int16_t));
     if (!pcm) return VAUD_ERR_OOM;
@@ -154,7 +160,7 @@ VaudResult vaud_parse_wav_s16(const void *wav_data, size_t wav_bytes,
     } else {
         uint32_t total = frames * channels;
         for (uint32_t i = 0; i < total; ++i) {
-            pcm[i] = (int16_t)(((int32_t)data_ptr[i] - 128) << 8);
+            pcm[i] = (int16_t)(((int32_t)data_ptr[i] - 128) * 256);
         }
     }
 
