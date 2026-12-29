@@ -8,7 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static SceUID        g_mutex   = -1;
+static SceKernelLwMutexWork g_mutex;
+static bool          g_mutex_ok = false;
 static SceUID        g_thread  = -1;
 static int           g_port    = -1;
 static uint32_t      g_grain   = VAUD_DEFAULT_GRAIN;
@@ -19,11 +20,11 @@ void vaud_hw_stop(void);
 void vaud_report_mix_cpu_ms(float ms);
 
 void vaud_lock(void) {
-    if (g_mutex >= 0) sceKernelLockMutex(g_mutex, 1, NULL);
+    if (g_mutex_ok) sceKernelLockLwMutex(&g_mutex, 1, NULL);
 }
 
 void vaud_unlock(void) {
-    if (g_mutex >= 0) sceKernelUnlockMutex(g_mutex, 1);
+    if (g_mutex_ok) sceKernelUnlockLwMutex(&g_mutex, 1);
 }
 
 static int audio_worker_thread(SceSize args, void *argp) {
@@ -49,13 +50,13 @@ VaudResult vaud_hw_start(const VaudDesc *desc) {
               ? SCE_AUDIO_OUT_PORT_TYPE_BGM
               : SCE_AUDIO_OUT_PORT_TYPE_MAIN;
 
-    g_mutex = sceKernelCreateMutex("VitaAudioMtx", 0, 0, NULL);
-    if (g_mutex < 0) return VAUD_ERR_SYS;
+    if (sceKernelCreateLwMutex(&g_mutex, "VitaAudioMtx", 0, 0, NULL) < 0) return VAUD_ERR_SYS;
+    g_mutex_ok = true;
 
     g_port = sceAudioOutOpenPort(ptype, (int)g_grain, (int)rate, SCE_AUDIO_OUT_MODE_STEREO);
     if (g_port < 0) {
-        sceKernelDeleteMutex(g_mutex);
-        g_mutex = -1;
+        sceKernelDeleteLwMutex(&g_mutex);
+        g_mutex_ok = false;
         return VAUD_ERR_SYS;
     }
     int vols[2] = { SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB };
@@ -99,9 +100,9 @@ void vaud_hw_stop(void) {
     }
     free(g_bufs[0]); g_bufs[0] = NULL;
     free(g_bufs[1]); g_bufs[1] = NULL;
-    if (g_mutex >= 0) {
-        sceKernelDeleteMutex(g_mutex);
-        g_mutex = -1;
+    if (g_mutex_ok) {
+        sceKernelDeleteLwMutex(&g_mutex);
+        g_mutex_ok = false;
     }
 }
 

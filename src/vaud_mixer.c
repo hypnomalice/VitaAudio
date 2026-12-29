@@ -488,6 +488,36 @@ static void convert_mix_to_s16(const float *mix, int16_t *out, uint32_t samples_
             int32x4_t vi = vcvtq_s32_f32(v);
             vst1_s16(out + i, vqmovn_s32(vi));
         }
+    } else {
+        /* Vectorized smooth rational soft-limiter: 0.95 + 0.05 * ex / (0.05 + ex) */
+        float32x4_t vvol   = vdupq_n_f32(master_vol);
+        float32x4_t v095   = vdupq_n_f32(0.95f);
+        float32x4_t v005   = vdupq_n_f32(0.05f);
+        float32x4_t vzero  = vdupq_n_f32(0.0f);
+        float32x4_t v32767 = vdupq_n_f32(32767.0f);
+        float32x4_t vmax   = vdupq_n_f32( 32767.0f);
+        float32x4_t vmin   = vdupq_n_f32(-32768.0f);
+        uint32x4_t  vsign  = vdupq_n_u32(0x80000000u);
+        for (; i + 4u <= samples_total; i += 4u) {
+            float32x4_t v    = vmulq_f32(vld1q_f32(mix + i), vvol);
+            float32x4_t ax   = vabsq_f32(v);
+            uint32x4_t  over = vcgtq_f32(ax, v095);
+            if (vgetq_lane_u32(over, 0) | vgetq_lane_u32(over, 1) |
+                vgetq_lane_u32(over, 2) | vgetq_lane_u32(over, 3)) {
+                float32x4_t ex    = vmaxq_f32(vsubq_f32(ax, v095), vzero);
+                float32x4_t denom = vaddq_f32(v005, ex);
+                float32x4_t inv   = vrecpeq_f32(denom);
+                inv               = vmulq_f32(vrecpsq_f32(denom, inv), inv);
+                float32x4_t sh    = vmlaq_f32(v095, v005, vmulq_f32(ex, inv));
+                float32x4_t mag   = vbslq_f32(over, sh, ax);
+                v = vreinterpretq_f32_u32(vbslq_u32(vsign, vreinterpretq_u32_f32(v),
+                                                    vreinterpretq_u32_f32(mag)));
+                clipped += (vgetq_lane_u32(over, 0) & 1u) + (vgetq_lane_u32(over, 1) & 1u) +
+                           (vgetq_lane_u32(over, 2) & 1u) + (vgetq_lane_u32(over, 3) & 1u);
+            }
+            float32x4_t s = vmaxq_f32(vminq_f32(vmulq_f32(v, v32767), vmax), vmin);
+            vst1_s16(out + i, vqmovn_s32(vcvtq_s32_f32(s)));
+        }
     }
 #endif
 
